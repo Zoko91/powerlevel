@@ -252,7 +252,10 @@ final class LogiBoltMonitor {
         }
 
         // 2b. HID++ 1.0 error (0x8F) for a known slot (e.g. 0x09 = ERR_RESOURCE_ERROR when device is off)
+        // Only react when PowerLevel itself had an in-flight query for this slot (ignores errors from other apps like SmoothMX).
         if reportID == 0x10 && bytes[2] == 0x8F, let info = slots[slot] {
+            let hadPending = pendingFeatureLookup.remove(slot) != nil || pendingBatteryQuery.remove(slot) != nil
+            guard hadPending else { return }
             let errCode = bytes[5]
             if errCode == 0x09 || errCode == 0x04 {
                 if batteries[info.kind]?.isOnline == true {
@@ -263,12 +266,21 @@ final class LogiBoltMonitor {
             return
         }
 
-        // 3. HID++ 2.0 responses for a known slot
+        // 3. HID++ 2.0 responses/events for a known slot
         guard reportID == 0x11, var info = slots[slot] else { return }
         let featureIndex = bytes[2]
         let funcAndSw = bytes[3]
         let swID = funcAndSw & 0x0F
         let fn = (funcAndSw & 0xF0) >> 4
+
+        // Any live HID++ 2.0 packet from an offline slot proves the device woke up — refresh its battery immediately!
+        if batteries[info.kind]?.isOnline != true,
+           !pendingFeatureLookup.contains(slot),
+           !pendingBatteryQuery.contains(slot),
+           !(featureIndex == 0x00 && fn == 0 && swID == Self.swIDGetFeature),
+           !(info.batteryFeatureIndex == featureIndex) {
+            queryBattery(slot: slot, featureIndex: info.batteryFeatureIndex)
+        }
 
         // Root GetFeature(0x1004) response — only accept when we actually requested it
         // (avoids collisions when Logi Options+ queries Root 0x00 for unrelated features)
