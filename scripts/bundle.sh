@@ -13,6 +13,7 @@ echo "Assembling ${BUNDLE_DIR}..."
 rm -rf "${BUNDLE_DIR}"
 mkdir -p "${MACOS_DIR}" "${CONTENTS_DIR}/Resources"
 cp ".build/release/${APP_NAME}" "${MACOS_DIR}/${APP_NAME}"
+strip -x "${MACOS_DIR}/${APP_NAME}"
 if [ -f "Resources/AppIcon.icns" ]; then
     cp "Resources/AppIcon.icns" "${CONTENTS_DIR}/Resources/AppIcon.icns"
 fi
@@ -50,8 +51,17 @@ cat > "${CONTENTS_DIR}/Info.plist" << 'EOF'
 </plist>
 EOF
 
-# Ad-hoc sign so macOS allows Launch at Login & local execution cleanly
-codesign --force --deep --sign - "${BUNDLE_DIR}"
+SIGN_ID="${CODESIGN_IDENTITY:-}"
+if [ -z "${SIGN_ID}" ]; then
+    SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ {print $2; exit}')
+fi
+if [ -n "${SIGN_ID}" ]; then
+    echo "Signing with local Apple Development identity..."
+    codesign --force --deep --sign "${SIGN_ID}" "${BUNDLE_DIR}"
+else
+    echo "Signing ad-hoc..."
+    codesign --force --deep --sign - "${BUNDLE_DIR}"
+fi
 
 echo "Done: ${BUNDLE_DIR}"
 ls -lh "${MACOS_DIR}/${APP_NAME}"

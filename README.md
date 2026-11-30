@@ -10,7 +10,7 @@ Ultra-lightweight native macOS menu bar battery monitor written in pure Swift (`
 - ~215 KB compiled binary, ~15 MB physical RAM footprint, 0% idle CPU
 - Native monochrome SF Symbols (`headphones`, `computermouse`, `keyboard`) with uniform sizing and monospaced digits
 - Polls every 5 minutes (with 60s timer coalescing) + instant updates on hardware push notifications and wake from sleep
-- Built-in **Launch at Login** toggle (`~/Library/LaunchAgents/com.powerlevel.app.plist`)
+- Built-in **Launch at Login** toggle using native macOS `SMAppService.mainApp`
 
 ## Build & Install
 

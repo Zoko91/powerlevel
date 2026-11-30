@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 
 final class StatusBarController: NSObject, NSMenuDelegate {
     private struct DisplaySnapshot: Equatable {
@@ -19,11 +20,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let cachedIcons: [DeviceKind: (image: NSImage, bounds: CGRect)]
     private let cachedBolt: (image: NSImage, bounds: CGRect)?
 
-    private static let launchAgentLabel = "com.powerlevel.app"
-    private static var launchAgentURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents/\(launchAgentLabel).plist")
-    }
+    private static let legacyLaunchAgentURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/LaunchAgents/com.powerlevel.app.plist")
 
     private lazy var timeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -50,6 +48,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         super.init()
 
+        migrateLegacyLaunchAgentIfNeeded()
         self.menu.delegate = self
         self.statusItem.menu = menu
 
@@ -58,6 +57,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
 
         renderButtonIfNeeded()
+    }
+
+    private func migrateLegacyLaunchAgentIfNeeded() {
+        let fm = FileManager.default
+        let url = Self.legacyLaunchAgentURL
+        guard fm.fileExists(atPath: url.path) else { return }
+        try? SMAppService.mainApp.register()
+        try? fm.removeItem(at: url)
     }
 
     func update(_ battery: DeviceBattery) {
@@ -207,7 +214,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private var isLaunchAtLoginEnabled: Bool {
-        FileManager.default.fileExists(atPath: Self.launchAgentURL.path)
+        SMAppService.mainApp.status == .enabled
     }
 
     @objc private func handleRefresh() {
@@ -215,26 +222,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func toggleLaunchAtLogin() {
-        let fm = FileManager.default
-        let url = Self.launchAgentURL
-
-        if fm.fileExists(atPath: url.path) {
-            try? fm.removeItem(at: url)
+        let service = SMAppService.mainApp
+        if service.status == .enabled {
+            try? service.unregister()
         } else {
-            let executablePath = Bundle.main.executablePath
-                ?? "/Applications/PowerLevel.app/Contents/MacOS/PowerLevel"
-            let plist: [String: Any] = [
-                "Label": Self.launchAgentLabel,
-                "ProgramArguments": [executablePath],
-                "RunAtLoad": true,
-                "KeepAlive": false,
-                "LimitLoadToSessionType": "Aqua"
-            ]
-            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
-                try? data.write(to: url, options: .atomic)
-            }
+            try? service.register()
         }
+        try? FileManager.default.removeItem(at: Self.legacyLaunchAgentURL)
     }
 
     @objc private func handleQuit() {
