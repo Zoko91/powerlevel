@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import IOKit
 import IOKit.hid
@@ -23,6 +24,8 @@ final class LogiBoltMonitor {
     private var slots: [UInt8: SlotInfo] = [:]
     private var pendingFeatureLookup: Set<UInt8> = []
     private var pendingBatteryQuery: Set<UInt8> = []
+    private var offlineWakeTimer: Timer?
+    private var isDiscovering = false
     private var batteries: [DeviceKind: DeviceBattery] = [
         .mouse: .offline(.mouse, name: "Logitech Mouse"),
         .keyboard: .offline(.keyboard, name: "Logitech Keyboard")
@@ -65,6 +68,7 @@ final class LogiBoltMonitor {
     }
 
     func stop() {
+        stopOfflineWakeTimer()
         if let dev = device {
             IOHIDDeviceClose(dev, IOOptionBits(kIOHIDOptionsTypeNone))
             device = nil
@@ -76,11 +80,16 @@ final class LogiBoltMonitor {
 
     func refresh() {
         guard device != nil else { return }
-        if slots.isEmpty {
+        let hasMouse = slots.values.contains { $0.kind == .mouse }
+        let hasKeyboard = slots.values.contains { $0.kind == .keyboard }
+        if !hasMouse || !hasKeyboard {
             discoverPairedSlots()
-        } else {
-            for (slot, info) in slots {
-                queryBattery(slot: slot, featureIndex: info.batteryFeatureIndex)
+        }
+        for (idx, entry) in slots.enumerated() {
+            let delay = Double(idx) * 0.04
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, let info = self.slots[entry.key] else { return }
+                self.queryBattery(slot: entry.key, featureIndex: info.batteryFeatureIndex)
             }
         }
     }
@@ -119,6 +128,7 @@ final class LogiBoltMonitor {
 
     private func detachDevice(_ dev: IOHIDDevice) {
         guard let current = device, CFEqual(current, dev) else { return }
+        stopOfflineWakeTimer()
         IOHIDDeviceClose(current, IOOptionBits(kIOHIDOptionsTypeNone))
         device = nil
         reportBuffer?.deallocate()
@@ -133,10 +143,57 @@ final class LogiBoltMonitor {
     }
 
     private func discoverPairedSlots() {
-        // Query Bolt receiver register 0xB5 for pairing info (0x50 + slot) and name (0x60 + slot)
+        guard device != nil, !isDiscovering else { return }
+        isDiscovering = true
+        // Pace Bolt 0xB5 slot queries (20ms apart) so the receiver TX queue never drops slot 6
+        // when another app (e.g. SmoothMX) opens the Bolt receiver simultaneously at login.
         for slot: UInt8 in 1...6 {
-            sendShort([0x10, 0xFF, 0x83, 0xB5, 0x50 + slot, 0x00, 0x00])
-            sendShort([0x10, 0xFF, 0x83, 0xB5, 0x60 + slot, 0x01, 0x00])
+            let delay = Double(slot - 1) * 0.020
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.device != nil else { return }
+                self.sendShort([0x10, 0xFF, 0x83, 0xB5, 0x50 + slot, 0x00, 0x00])
+                if slot == 6 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                        self?.isDiscovering = false
+                        self?.syncOfflineWakeTimer()
+                    }
+                }
+            }
+        }
+    }
+
+    private func syncOfflineWakeTimer() {
+        let hasOfflinePairedSlot = slots.values.contains { info in
+            batteries[info.kind]?.isOnline != true
+        }
+        if hasOfflinePairedSlot {
+            guard offlineWakeTimer == nil else { return }
+            let timer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.checkOfflineSlotsOnInput()
+                }
+            }
+            timer.tolerance = 3.0
+            offlineWakeTimer = timer
+        } else {
+            stopOfflineWakeTimer()
+        }
+    }
+
+    private func stopOfflineWakeTimer() {
+        offlineWakeTimer?.invalidate()
+        offlineWakeTimer = nil
+    }
+
+    private func checkOfflineSlotsOnInput() {
+        guard device != nil else { return }
+        for (slot, info) in slots {
+            guard batteries[info.kind]?.isOnline != true else { continue }
+            let eventType: CGEventType = (info.kind == .keyboard) ? .keyDown : .mouseMoved
+            let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: eventType)
+            if idle < 12.0 {
+                queryBattery(slot: slot, featureIndex: info.batteryFeatureIndex)
+            }
         }
     }
 
@@ -208,12 +265,23 @@ final class LogiBoltMonitor {
                 }
                 guard let kind else { return }
 
-                if slots[targetSlot] == nil {
+                let isNewSlot = slots[targetSlot] == nil
+                if isNewSlot {
                     slots[targetSlot] = SlotInfo(kind: kind, name: kind.fallbackName, batteryFeatureIndex: nil)
                 } else {
                     slots[targetSlot]?.kind = kind
                 }
-                queryBattery(slot: targetSlot, featureIndex: slots[targetSlot]?.batteryFeatureIndex)
+                // Request device name and battery with slight spacing so the Bolt TX queue never overflows
+                if isNewSlot || slots[targetSlot]?.name == kind.fallbackName {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+                        self?.sendShort([0x10, 0xFF, 0x83, 0xB5, 0x60 + targetSlot, 0x01, 0x00])
+                    }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.060) { [weak self] in
+                    guard let self, let info = self.slots[targetSlot] else { return }
+                    self.queryBattery(slot: targetSlot, featureIndex: info.batteryFeatureIndex)
+                }
+                syncOfflineWakeTimer()
             } else if sub >= 0x61 && sub <= 0x66 && bytes.count >= 8 {
                 let targetSlot = sub - 0x60
                 let nameLen = Int(bytes[6])
@@ -241,8 +309,12 @@ final class LogiBoltMonitor {
                 if linkLost {
                     batteries[info.kind] = .offline(info.kind, name: info.name)
                     onUpdate?(batteries)
+                    syncOfflineWakeTimer()
                 } else {
-                    queryBattery(slot: slot, featureIndex: info.batteryFeatureIndex)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                        guard let self, let latest = self.slots[slot] else { return }
+                        self.queryBattery(slot: slot, featureIndex: latest.batteryFeatureIndex)
+                    }
                 }
             } else {
                 // New or previously undiscovered slot just connected
@@ -262,6 +334,7 @@ final class LogiBoltMonitor {
                     batteries[info.kind] = .offline(info.kind, name: info.name)
                     onUpdate?(batteries)
                 }
+                syncOfflineWakeTimer()
             }
             return
         }
@@ -332,6 +405,7 @@ final class LogiBoltMonitor {
                 lastUpdated: Date()
             )
             onUpdate?(batteries)
+            syncOfflineWakeTimer()
         }
     }
 }
